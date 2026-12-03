@@ -1,0 +1,43 @@
+#include "/Engine/Public/Platform.ush"
+
+// Raw IFFT outputs
+Texture2D<float2> HeightTexture; // h + i*Dxy
+Texture2D<float2> SlopeTexture; // dh/dx + i*dh/dy
+Texture2D<float2> DisplacementTexture; // Dx + i*Dy
+Texture2D<float2> DerivativeTexture; // dDx/dx + i*dDy/dy
+Texture2D<float> FoamTexture;
+
+// R = Dx, G = Dy, B = height, A = dDx/dy
+RWTexture2D<float4> OutputDisplacement;
+// R = dh/dx, G = dh/dy, B = dDx/dx, A = dDy/dy
+RWTexture2D<float4> OutputDerivatives;
+// R = sx^2, G = sy^2, B = sx*sy, A = reserved (persistent foam later)
+RWTexture2D<float4> OutputMoments;
+
+int2 GridSize;
+float Scale;
+float Choppiness;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    // Undo the centred-k frequency shift
+    float Sign = ((p.x + p.y) & 1u) ? -1.0 : 1.0;
+    float S = Sign * Scale;
+    float C = S * Choppiness;
+
+    float2 HeightDxy = HeightTexture.Load(int3(p, 0));
+    float2 Slope = SlopeTexture.Load(int3(p, 0)) * S;
+    float2 Disp = DisplacementTexture.Load(int3(p, 0));
+    float2 Deriv = DerivativeTexture.Load(int3(p, 0));
+
+    OutputDisplacement[p] = float4(Disp.x * C, Disp.y * C, HeightDxy.x * S, HeightDxy.y * C);
+    OutputDerivatives[p] = float4(Slope.x, Slope.y, Deriv.x * C, Deriv.y * C);
+    OutputMoments[p] = float4(Slope.x * Slope.x, Slope.y * Slope.y, Slope.x * Slope.y, FoamTexture.Load(int3(p, 0)));
+}

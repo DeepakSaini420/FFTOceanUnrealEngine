@@ -1,0 +1,246 @@
+#include "/Engine/Public/Platform.ush"
+
+// ---------------------------------------------------------------------------
+// Inputs / outputs
+// ---------------------------------------------------------------------------
+Texture2D<float2> InitialSpectrum; // Gaussian noise xi(k), from OceanCompute.usf
+RWTexture2D<float2> OutputSpectrum; // h(k,t)
+RWTexture2D<float2> OutputSlopeSpectrum; // packed slopes: i*kx*h + i*(i*ky*h)
+RWTexture2D<float2> OutputDisplacementSpectrum;
+RWTexture2D<float2> OutputDerivativeSpectrum;
+
+int2 GridSize;
+float PatchSize; // metres
+float Time; // seconds
+float Depth; // metres
+float ShortWaveLength; // cutoff / 2pi in metres, 0 = off
+float KLow; // rad/m, inclusive: this cascade's band
+float KHigh; // rad/m, exclusive
+
+float4 WindParams; // x = Hs (m), y = peak omega (rad/s), z = gamma, w = spreading s at peak
+float2 WindDirection; // unit vector
+float4 SwellParams; // same layout as WindParams
+float2 SwellDirection; // unit vector
+
+float WindDirectionality;
+
+static const float TWO_PI = 6.28318530718;
+static const float INV_2SQRTPI = 0.28209479177; // 1 / (2 sqrt(pi))
+static const float INV_TWO_PI = 0.15915494309;
+static const float GRAVITY = 9.81;
+
+// ---------------------------------------------------------------------------
+// Complex helpers
+// ---------------------------------------------------------------------------
+float2 ComplexMul(float2 A, float2 B)
+{
+    return float2(A.x * B.x - A.y * B.y,
+                  A.x * B.y + A.y * B.x);
+}
+
+float2 ComplexConj(float2 A)
+{
+    return float2(A.x, -A.y);
+}
+
+// ---------------------------------------------------------------------------
+// Grid
+// ---------------------------------------------------------------------------
+float2 WaveVector(uint2 Index)
+{
+    return (float2(Index) - float2(GridSize) * 0.5) * (TWO_PI / PatchSize);
+}
+
+// ---------------------------------------------------------------------------
+// Dispersion (finite depth): w^2 = g k tanh(k h)
+// ---------------------------------------------------------------------------
+float Dispersion(float k)
+{
+    return sqrt(GRAVITY * k * tanh(min(k * Depth, 20.0)));
+}
+
+// dw/dk, used to convert S(w) into S(k)
+float DispersionDerivative(float k, float Omega)
+{
+    float th = tanh(min(k * Depth, 20.0));
+    return GRAVITY * (th + k * Depth * (1.0 - th * th)) / (2.0 * max(Omega, 1e-6));
+}
+
+// ---------------------------------------------------------------------------
+// JONSWAP (Hs / Tp form), integrates to Hs^2 / 16. Gamma = 1 -> Pierson-Moskowitz.
+// ---------------------------------------------------------------------------
+float JONSWAP(float w, float wp, float Hs, float Gamma)
+{
+    if (w < 0.35 * wp)
+    {
+        return 0.0; // spectrum underflows to zero below this anyway
+    }
+
+    float Sigma = (w <= wp) ? 0.07 : 0.09;
+    float r = (w - wp) / (Sigma * wp);
+    float Peak = pow(Gamma, exp(-0.5 * r * r));
+    float AGamma = 1.0 - 0.287 * log(Gamma);
+
+    float Ratio = wp / w;
+    float Ratio4 = Ratio * Ratio * Ratio * Ratio;
+
+    // (5/16) Hs^2 wp^4 w^-5 exp(-5/4 (wp/w)^4) * peak enhancement
+    return AGamma * 0.3125 * Hs * Hs * Ratio4 / w * exp(-1.25 * Ratio4) * Peak;
+}
+
+// ---------------------------------------------------------------------------
+// TMA depth attenuation (Kitaigorodskii)
+// ---------------------------------------------------------------------------
+float TMA(float w)
+{
+    float wh = w * sqrt(Depth / GRAVITY);
+    if (wh <= 1.0)
+        return 0.5 * wh * wh;
+    if (wh <= 2.0)
+        return 1.0 - 0.5 * (2.0 - wh) * (2.0 - wh);
+    return 1.0;
+}
+
+// ---------------------------------------------------------------------------
+// Hasselmann directional spreading, scaled so sPeak controls crest length.
+// sPeak = 9.77 reproduces the original Hasselmann curve.
+// ---------------------------------------------------------------------------
+float SpreadingS(float w, float wp, float sPeak)
+{
+    float Ratio = max(w / wp, 1e-4);
+    float s = (w <= wp) ? 6.97 * pow(Ratio, 4.06)
+                        : 9.77 * pow(Ratio, -2.33);
+    return s * (sPeak / 9.77);
+}
+
+// cos^2s(theta/2), normalised over the full circle.
+// Gamma(s+1) / Gamma(s+1/2) ~= sqrt(s + 1/4)
+float Cos2s(float CosTheta, float s)
+{
+    s = max(s, 0.5);
+    float Norm = INV_2SQRTPI * sqrt(s + 0.25);
+    return Norm * pow(saturate(0.5 * (1.0 + CosTheta)), s);
+}
+
+// ---------------------------------------------------------------------------
+// One sea system (wind sea or swell): S(w) * D(w, theta)
+// ---------------------------------------------------------------------------
+float SeaComponent(float2 KHat, float w, float4 Params, float2 Direction,float Directionality)
+{
+    float Hs = Params.x;
+    float wp = Params.y;
+    float Gamma = Params.z;
+    float sPeak = Params.w;
+
+    if (Hs <= 0.0)
+    {
+        return 0.0;
+    }
+
+    float S = JONSWAP(w, wp, Hs, Gamma);
+    if (S <= 0.0)
+    {
+        return 0.0;
+    }
+    
+    float D = Cos2s(dot(KHat, Direction), SpreadingS(w, wp, sPeak));
+
+    D = lerp(INV_TWO_PI, D, saturate(Directionality));
+    return S * D;
+}
+
+// ---------------------------------------------------------------------------
+// Full directional spectrum in wavenumber space
+// ---------------------------------------------------------------------------
+float Spectrum(float2 K)
+{
+    float kLen = length(K);
+    if (kLen < 1e-6)
+    {
+        return 0.0; // no DC component
+    }
+
+    // Each cascade owns only its band, so no wave is counted twice
+    if (kLen < KLow || kLen >= KHigh)
+    {
+        return 0.0;
+    }
+
+    float w = Dispersion(kLen);
+    float dwdk = DispersionDerivative(kLen, w);
+    float2 KHat = K / kLen;
+
+    float E = SeaComponent(KHat, w, WindParams, WindDirection,WindDirectionality)
+            + SeaComponent(KHat, w, SwellParams, SwellDirection,1.0);
+
+    E *= TMA(w);
+
+    if (ShortWaveLength > 0.0)
+    {
+        float kl = kLen * ShortWaveLength;
+        E *= exp(-kl * kl);
+    }
+
+    // Polar S(w, theta) -> Cartesian S(kx, ky)
+    return E * dwdk / kLen;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = uint2(GridSize);
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    uint2 pOpposite = (Size - p) % Size; // texel holding -k
+
+    float2 K = WaveVector(p);
+    float2 KMinus = WaveVector(pOpposite);
+    float DeltaK = TWO_PI / PatchSize;
+
+    // Live spectrum x fixed noise.
+    // 0.25: the h(k) + conj(h(-k)) pair doubles variance, complex noise doubles it again -> 4*sigma = Hs
+    float2 H0k = InitialSpectrum.Load(int3(p, 0))
+                    * sqrt(Spectrum(K) * 0.25) * DeltaK;
+    float2 H0MinusK = InitialSpectrum.Load(int3(pOpposite, 0))
+                    * sqrt(Spectrum(KMinus) * 0.25) * DeltaK;
+
+    // Time evolution with the same dispersion as the spectrum
+    float Omega = Dispersion(length(K));
+    float Phase = Omega * Time;
+
+    float2 Rot = float2(cos(Phase), sin(Phase)); // e^{+iwt}
+    float2 RotNeg = float2(Rot.x, -Rot.y); // e^{-iwt}
+
+    // h(k,t) = h0(k) e^{iwt} + conj(h0(-k)) e^{-iwt}   (keeps the result real after IFFT)
+    float2 Hkt = ComplexMul(H0k, Rot) + ComplexMul(ComplexConj(H0MinusK), RotNeg);
+    
+    float kLen = length(K);
+    float kInv = (kLen > 1e-6) ? 1.0 / kLen : 0.0;
+    float2 iH = float2(-Hkt.y, Hkt.x);
+    
+    float2 Dxy = -(K.x * K.y * kInv) * Hkt;
+    OutputSpectrum[p] = Hkt + float2(-Dxy.y, Dxy.x);
+    
+    //OutputSpectrum[p] = Hkt;
+    float2 Slope = K.x * iH - K.y * Hkt;
+
+    // Packed slopes: after IFFT, real = dh/dx, imag = dh/dy
+    //float2 iH = float2(-Hkt.y, Hkt.x);
+    
+    
+    OutputSlopeSpectrum[p] = Slope;
+    
+    OutputDisplacementSpectrum[p] = Slope * kInv;
+    
+    float2 DXX = -(K.x * K.x * kInv) * Hkt;
+    float2 Dyy = -(K.y * K.y * kInv) * Hkt;
+    OutputDerivativeSpectrum[p] = DXX + float2(-Dyy.y, Dyy.x);
+    
+}

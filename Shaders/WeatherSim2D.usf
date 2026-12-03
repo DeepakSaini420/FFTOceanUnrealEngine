@@ -1,0 +1,215 @@
+#include "/Engine/Public/Platform.ush"
+
+#define THREADS 8
+
+#if FIELD_IS_VELOCITY
+    #define FIELD float2
+#else
+    #define FIELD float4
+#endif
+
+int2 GridSize;
+float CellSize; // meters per cell
+float DeltaTime; // sim seconds
+float Dissipation; // exp(-k*dt), from CPU
+
+SamplerState LinearClamp;
+
+Texture2D<float2> VelocityIn;
+RWTexture2D<float2> VelocityOut;
+RWTexture2D<float2> VelocityRW;
+Texture2D<float4> ScalarIn;
+RWTexture2D<float4> ScalarOut;
+RWTexture2D<float4> ScalarRW;
+Texture2D<float> PressureIn;
+RWTexture2D<float> PressureOut;
+Texture2D<float> DivergenceIn;
+RWTexture2D<float> DivergenceOut;
+RWTexture2D<float4> DebugOut;
+
+Texture2D<FIELD> FieldIn;
+Texture2D<FIELD> FieldFwd;
+Texture2D<FIELD> FieldBwd;
+RWTexture2D<FIELD> FieldOut;
+float DtSign;
+
+
+float MacCormackStrength;
+float2 SplatCenter; // cells
+float SplatRadius; // cells
+float2 SplatForce; // m/s^2
+float4 SplatScalar; // amount per sim second
+float VisMaxSpeed; // m/s
+
+bool Outside(int2 p)
+{
+    return any(p < 0) || any(p >= GridSize);
+}
+
+[numthreads(THREADS,THREADS,1)]
+void AdvectCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+    {
+        return;
+    }
+    
+    float2 vel = VelocityIn.Load(int3(p, 0));
+    float2 pos = float2(p) + 0.5 - DtSign * DeltaTime * vel / CellSize;
+    FieldOut[p] = FieldIn.SampleLevel(LinearClamp, pos / float2(GridSize), 0) * Dissipation;
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void MacCormackCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+
+    FIELD phiN = FieldIn.Load(int3(p, 0));
+    FIELD fwd = FieldFwd.Load(int3(p, 0));
+    FIELD bwd = FieldBwd.Load(int3(p, 0));
+    FIELD result = fwd + (0.5 * MacCormackStrength) * (phiN - bwd);
+
+    // Limiter: clamp to the 4 texels the backtrace interpolated between
+    float2 vel = VelocityIn.Load(int3(p, 0));
+    float2 pos = float2(p) + 0.5 - DeltaTime * vel / CellSize;
+    int2 b = int2(floor(pos - 0.5));
+    int2 i0 = clamp(b, 0, GridSize - 1);
+    int2 i1 = clamp(b + 1, 0, GridSize - 1);
+    FIELD a = FieldIn.Load(int3(i0.x, i0.y, 0));
+    FIELD c = FieldIn.Load(int3(i1.x, i0.y, 0));
+    FIELD d = FieldIn.Load(int3(i0.x, i1.y, 0));
+    FIELD e = FieldIn.Load(int3(i1.x, i1.y, 0));
+    FIELD mn = min(min(a, c), min(d, e));
+    FIELD mx = max(max(a, c), max(d, e));
+
+    FieldOut[p] = clamp(result, mn, mx) * Dissipation;
+}
+
+
+// ---------------- Forces ----------------
+[numthreads(THREADS, THREADS, 1)]
+void SplatCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float2 d = float2(p) + 0.5 - SplatCenter;
+    float w = exp(-dot(d, d) / (SplatRadius * SplatRadius));
+    VelocityRW[p] += SplatForce * DeltaTime * w;
+    ScalarRW[p] += SplatScalar * DeltaTime * w;
+}
+
+// ---------------- Projection ----------------
+// Solid walls: the mirrored velocity outside makes the wall-face flux zero.
+float2 VelWall(int2 p, float2 c)
+{
+    return Outside(p) ? -c : VelocityIn.Load(int3(p, 0));
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void DivergenceCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float2 c = VelocityIn.Load(int3(p, 0));
+    float L = VelWall(p + int2(-1, 0), c).x;
+    float R = VelWall(p + int2(1, 0), c).x;
+    float B = VelWall(p + int2(0, -1), c).y;
+    float T = VelWall(p + int2(0, 1), c).y;
+    DivergenceOut[p] = 0.5 * ((R - L) + (T - B)) / CellSize;
+}
+
+// Neumann boundary: pressure outside = pressure inside.
+float P(int2 p, float c)
+{
+    return Outside(p) ? c : PressureIn.Load(int3(p, 0));
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void JacobiCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float c = PressureIn.Load(int3(p, 0));
+    float sum = P(p + int2(-1, 0), c) + P(p + int2(1, 0), c) + P(p + int2(0, -1), c) + P(p + int2(0, 1), c);
+    PressureOut[p] = 0.25 * (sum - DivergenceIn.Load(int3(p, 0)) * CellSize * CellSize);
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void SubtractGradientCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float c = PressureIn.Load(int3(p, 0));
+    float2 grad = 0.5 * float2(P(p + int2(1, 0), c) - P(p + int2(-1, 0), c),
+                               P(p + int2(0, 1), c) - P(p + int2(0, -1), c)) / CellSize;
+    VelocityRW[p] -= grad;
+}
+
+// ---------------- Debug view ----------------
+[numthreads(THREADS, THREADS, 1)]
+void VisualizeCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float2 v = VelocityIn.Load(int3(p, 0));
+    if (any(isnan(v)) || any(isinf(v)))
+    {
+        DebugOut[p] = float4(1, 0, 0, 1);
+        return;
+    }
+    float len = length(v);
+    float2 n = len > 1e-5 ? v / len : 0;
+    float speed = saturate(len / VisMaxSpeed);
+    float3 dir = float3(0.5 + 0.5 * n, 0.5);
+    float dye = saturate(ScalarIn.Load(int3(p, 0)).r);
+    DebugOut[p] = float4(lerp(dir * speed, 1.0.xxx, dye), 1);
+}
+
+Texture2D<float> CurlIn;
+RWTexture2D<float> CurlOut;
+float VorticityStrength;
+
+float2 VelClamped(int2 p)
+{
+    return VelocityIn.Load(int3(clamp(p, 0, GridSize - 1), 0));
+}
+float AbsCurl(int2 p)
+{
+    return abs(CurlIn.Load(int3(clamp(p, 0, GridSize - 1), 0)));
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void CurlCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float dvdx = VelClamped(p + int2(1, 0)).y - VelClamped(p - int2(1, 0)).y;
+    float dudy = VelClamped(p + int2(0, 1)).x - VelClamped(p - int2(0, 1)).x;
+    CurlOut[p] = 0.5 * (dvdx - dudy) / CellSize; // 1/s
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void VorticityForceCS(uint3 Id : SV_DispatchThreadID)
+{
+    int2 p = int2(Id.xy);
+    if (Outside(p))
+        return;
+    float2 eta = float2(AbsCurl(p + int2(1, 0)) - AbsCurl(p - int2(1, 0)),
+                        AbsCurl(p + int2(0, 1)) - AbsCurl(p - int2(0, 1)));
+    float len = length(eta);
+    if (len < 1e-6)
+        return;
+    float2 N = eta / len;
+    float w = CurlIn.Load(int3(p, 0));
+    float gain = saturate(VorticityStrength * DeltaTime); // fraction applied this step
+    VelocityRW[p] += gain * CellSize * float2(N.y * w, -N.x * w);
+}

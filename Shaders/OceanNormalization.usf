@@ -1,0 +1,25 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2>   InputTexture;
+RWTexture2D<float2> OutputTexture;
+
+int2  GridSize;
+float Scale;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 P = DispatchThreadId.xy;
+
+    if (any(P >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    // Spectrum was built with centred k (index - N/2):
+    // undo the half-grid frequency shift with (-1)^(x+y)
+    float Sign = ((P.x + P.y) & 1u) ? -1.0 : 1.0;
+
+    float2 Value = InputTexture.Load(int3(P, 0));
+    OutputTexture[P] = Value * (Sign * Scale);
+}

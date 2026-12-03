@@ -1,0 +1,96 @@
+#include "/Engine/Public/Platform.ush"
+
+RWTexture2D<float2> OutputHeight;
+
+int2   GridSize;
+float  PatchSize;
+float  WindSpeed;
+float  PhillipA;
+float2 WindDirection;
+float  Time;
+
+static const float TWO_PI  = 6.28318530718;
+static const float GRAVITY = 9.81;
+
+float2 Hash22(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// Box-Muller: two independent standard normals
+float2 RandomGaussian(float2 Seed)
+{
+    float2 r = Hash22(Seed + float2(12.34, 56.78));
+    float u1 = max(r.x, 1e-7);
+    float radius = sqrt(-2.0 * log(u1));
+    float theta  = TWO_PI * r.y;
+    return radius * float2(cos(theta), sin(theta));
+}
+
+float2 ComplexMul(float2 A, float2 B)
+{
+    return float2(A.x * B.x - A.y * B.y,
+                  A.x * B.y + A.y * B.x);
+}
+
+float2 ComplexConj(float2 A)
+{
+    return float2(A.x, -A.y);
+}
+
+// Texel index -> wave vector k, centred so DC sits in the middle
+float2 WaveVector(uint2 Index)
+{
+    float2 Centered = float2(Index) - float2(GridSize) * 0.5;
+    return Centered * (TWO_PI / PatchSize);
+}
+
+float Phillips(float2 K)
+{
+    float kLen = length(K);
+    if (kLen < 1e-6)
+    {
+        return 0.0;
+    }
+
+    float L     = (WindSpeed * WindSpeed) / GRAVITY;
+    float k2    = kLen * kLen;
+    float Align = dot(K / kLen, normalize(WindDirection));
+
+    return PhillipA * exp(-1.0 / (k2 * L * L)) / (k2 * k2) * Align * Align;
+}
+
+float2 InitialSpectrum(uint2 Index)
+{
+    float2 K = WaveVector(Index);
+    return RandomGaussian(float2(Index)) * sqrt(Phillips(K) * 0.5);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = uint2(GridSize);
+    uint2 p    = DispatchThreadId.xy;
+
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    uint2 pOpposite = (Size - p) % Size;   // index of -k
+
+    float2 H0k      = InitialSpectrum(p);
+    float2 H0MinusK = InitialSpectrum(pOpposite);
+
+    float  Omega  = sqrt(GRAVITY * length(WaveVector(p)));
+    float  Phase  = Omega * Time;
+    float2 Rot    = float2(cos(Phase), sin(Phase));   // e^{+i w t}
+    float2 RotNeg = float2(Rot.x, -Rot.y);  // e^{-i w t}
+
+    // h(k,t) = h0(k) e^{iwt} + conj(h0(-k)) e^{-iwt}
+    float2 Hkt = ComplexMul(H0k, Rot) + ComplexMul(ComplexConj(H0MinusK), RotNeg);
+
+    OutputHeight[p] = Hkt;   // change to Hkt once H0 looks right
+}

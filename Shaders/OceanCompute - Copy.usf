@@ -1,0 +1,43 @@
+#include "/Engine/Public/Platform.ush"
+
+// Complex Gaussian noise xi(k), generated once per cascade
+RWTexture2D<float2> OutputSpectrum;
+
+int2 GridSize;
+uint Seed;
+
+static const float TWO_PI = 6.28318530718;
+
+uint HashPCG(uint Input)
+{
+    uint State = Input * 747796405u + 2891336453u;
+    uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+    return (Word >> 22u) ^ Word;
+}
+
+float2 SampleGaussianNoise(uint2 PixelCoord)
+{
+    uint Base = PixelCoord.y * 4096u + PixelCoord.x;
+
+    uint H1 = HashPCG(Base ^ HashPCG(Seed));
+    uint H2 = HashPCG(H1 ^ 0x9E3779B9u);
+
+    float U1 = max(float(H1) * (1.0 / 4294967296.0), 1e-7);
+    float U2 = float(H2) * (1.0 / 4294967296.0);
+
+    float Radius = sqrt(-2.0 * log(U1));
+    float Theta = TWO_PI * U2;
+    return Radius * float2(cos(Theta), sin(Theta));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    OutputSpectrum[p] = SampleGaussianNoise(p);
+}

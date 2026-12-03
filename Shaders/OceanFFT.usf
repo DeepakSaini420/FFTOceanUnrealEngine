@@ -1,0 +1,118 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2> InputSpectrum;
+RWTexture2D<float2> OutputSpectrum;
+
+uint2 GridSize; // Changed to uint2 to match compute logic cleanly
+int Axis;
+int Stage;
+
+uint ReverseBit(uint Value, uint numBits)
+{
+    uint result = 0;
+    
+    for (uint i = 0; i < numBits; ++i)
+    {
+        result = (result << 1) | (Value & 1);
+        Value >>= 1;
+    }
+    
+    return result;
+}
+
+float2 ComplexMultiply(float2 A, float2 B)
+{
+    return float2(
+        A.x * B.x - A.y * B.y,
+        A.x * B.y + A.y * B.x
+    );
+}
+
+[numthreads(8, 8, 1)]
+void BitReverseCS(uint3 DispatchThreadID : SV_DispatchThreadID) // Fixed typo here
+{
+    uint2 p = DispatchThreadID.xy;
+    uint2 size = GridSize;
+    
+    if (any(p >= size))
+        return;
+    
+    uint N = (Axis == 0) ? size.x : size.y;
+    uint NumBits = 0;
+    
+    for (uint Temp = N; Temp > 1; Temp >>= 1)
+    {
+        ++NumBits;
+    }
+    
+    uint Index = (Axis == 0) ? p.x : p.y;
+    uint ReverseIndex = ReverseBit(Index, NumBits);
+    
+    uint2 Source = p;
+    uint2 Destination = p;
+    
+    if (Axis == 0)
+    {
+        Source.x = Index;
+        Destination.x = ReverseIndex;
+    }
+    else
+    {
+        Source.y = Index;
+        Destination.y = ReverseIndex;
+    }
+    
+    OutputSpectrum[Destination] = InputSpectrum[Source];
+}
+
+[numthreads(8, 8, 1)]
+void ButterflyCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    uint2 Size = GridSize;
+
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    uint N = (Axis == 0) ? Size.x : Size.y;
+
+    uint HalfSize = 1u << Stage;
+    uint BlockSize = HalfSize << 1;
+
+    uint Index = (Axis == 0) ? p.x : p.y;
+
+    uint BlockStart = (Index / BlockSize) * BlockSize;
+    uint LocalIndex = Index % BlockSize;
+    uint Offset = LocalIndex % HalfSize;
+
+    uint EvenIndex = BlockStart + Offset;
+    uint OddIndex = EvenIndex + HalfSize;
+
+    uint2 EvenCoord = p;
+    uint2 OddCoord = p;
+
+    if (Axis == 0)
+    {
+        EvenCoord.x = EvenIndex;
+        OddCoord.x = OddIndex;
+    }
+    else
+    {
+        EvenCoord.y = EvenIndex;
+        OddCoord.y = OddIndex;
+    }
+
+    float2 A = InputSpectrum[EvenCoord];
+    float2 B = InputSpectrum[OddCoord];
+
+    float Angle = 6.28318530718 * Offset / BlockSize;
+    float2 Twiddle = float2(cos(Angle), sin(Angle));
+
+    float2 T = ComplexMultiply(B, Twiddle);
+
+    float2 Result = (LocalIndex < HalfSize) ? (A + T) : (A - T);
+
+    OutputSpectrum[p] = Result;
+}

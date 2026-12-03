@@ -1,0 +1,42 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2> HeightTexture; // raw IFFT: x = h, y = dDx/dy
+Texture2D<float2> DerivativeTexture; // raw IFFT: x = dDx/dx, y = dDy/dy
+Texture2D<float> PrevFoam; // last frame's foam
+RWTexture2D<float> OutputFoam;
+
+int2 GridSize;
+float Scale;
+float Choppiness;
+float DeltaTime; // ocean time step (s)
+float FoamDecayRate; // 1/s: how fast foam dissolves
+float JacobianThreshold; // compression where new foam starts
+float FoamMultiplier; // how quickly foam reaches full coverage
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    // Same sign correction and scaling as the pack pass
+    float Sign = ((p.x + p.y) & 1u) ? -1.0 : 1.0;
+    float C = Sign * Scale * Choppiness;
+
+    float Dxy = HeightTexture.Load(int3(p, 0)).y * C;
+    float2 D = DerivativeTexture.Load(int3(p, 0)) * C; // dDx/dx, dDy/dy
+
+    // Jacobian of this cascade: < 1 compressed, < 0 folding
+    float J = (1.0 + D.x) * (1.0 + D.y) - Dxy * Dxy;
+
+    // Fresh foam where the surface is compressed
+    float Fresh = saturate((JacobianThreshold - J) * FoamMultiplier);
+
+    // Old foam dissolves; fresh foam tops it up
+    float Old = PrevFoam.Load(int3(p, 0)) * exp(-FoamDecayRate * DeltaTime);
+
+    OutputFoam[p] = max(Old, Fresh);
+}

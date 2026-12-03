@@ -1,0 +1,27 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2> SlopeTexture;
+RWTexture2D<float4> OutputNormal;
+
+int2 GridSize;
+float Scale;
+
+[numthreads(8,8,1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    
+    if(any(p>=uint2(GridSize)))
+    {
+        return;
+    }
+    
+    
+    float sign = ((p.x + p.y) & 1u) ? -1.0 : 1.0;
+    float2 Slope = SlopeTexture.Load(int3(p, 0)) * (sign * Scale);
+    
+    float3 Normal = normalize(float3(-Slope.x, -Slope.y, 1.0));
+    
+    OutputNormal[p] = float4(Normal, 0.0);
+}
+

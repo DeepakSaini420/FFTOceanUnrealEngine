@@ -1,0 +1,41 @@
+#include "/Engine/Public/Platform.ush"
+
+RWTexture2D<float2> OutputSpectrum; // complex Gaussian noise xi(k)
+
+int2 GridSize;
+
+static const float TWO_PI = 6.28318530718;
+
+uint2 Pcg2D(uint2 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return v;
+}
+
+// Box-Muller: two independent standard normals
+float2 RandomGaussian(uint2 Index)
+{
+    float2 r = float2(Pcg2D(Index)) * (1.0 / 4294967296.0);
+    float u1 = max(r.x, 1e-7);
+    float radius = sqrt(-2.0 * log(u1));
+    float theta = TWO_PI * r.y;
+    return radius * float2(cos(theta), sin(theta));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    OutputSpectrum[p] = RandomGaussian(p);
+}

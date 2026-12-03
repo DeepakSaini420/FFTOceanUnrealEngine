@@ -1,0 +1,217 @@
+#include "/Engine/Public/Platform.ush"
+
+static const float TWO_PI = 6.28318530718;
+static const float GRAVITY = 9.81;
+
+// ---------------------------------------------------------------------------
+// Shared
+// ---------------------------------------------------------------------------
+int2 GridSize;
+float DomainSize; // metres
+float Dt; // seconds
+
+float2 Conj(float2 A)
+{
+    return float2(A.x, -A.y);
+}
+float2 MulI(float2 A)
+{
+    return float2(-A.y, A.x);
+} // i * A
+float2 DivI(float2 A)
+{
+    return float2(A.y, -A.x);
+} // A / i
+float Sq(float X)
+{
+    return X * X;
+}
+
+// Ship (used by SourceCS and OutputCS)
+float2 ShipCenter; // metres, relative to the domain centre
+float2 ShipDirection; // unit vector
+float4 ShipShape; // x = half length, y = half beam, z = draft (m), w = strength (0..1)
+
+// Smooth ship footprint (C1 at the edges, no ringing). X in metres, relative to the domain centre
+float ShipPressureShape(float2 X)
+{
+    float2 Local = X - ShipCenter;
+    float2 Perp = float2(-ShipDirection.y, ShipDirection.x);
+    float u = dot(Local, ShipDirection) / ShipShape.x;
+    float v = dot(Local, Perp) / ShipShape.y;
+    return Sq(saturate(1.0 - u * u)) * Sq(saturate(1.0 - v * v));
+}
+
+Texture2D<float2> StateIn; // h + i*phi (used by SourceCS and OutputCS)
+
+// ---------------------------------------------------------------------------
+// 1. Domain scroll + sources + sponge (spatial domain)
+// ---------------------------------------------------------------------------
+float SpongeWidth; // fraction of the domain (0..0.5)
+float SpongeStrength; // 1/s
+int2 Shift; // whole texels the domain moved this frame
+
+RWTexture2D<float2> StateOut; // conj, ready for the forward FFT
+
+[numthreads(8, 8, 1)]
+void SourceCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= uint2(GridSize)))
+    {
+        return;
+    }
+
+    // Domain scroll: the new texel p was old texel p + Shift. New water enters calm.
+    int2 Src = int2(p) + Shift;
+    float2 State = float2(0.0, 0.0);
+    if (all(Src >= 0) && all(Src < GridSize))
+    {
+        State = StateIn.Load(int3(Src, 0));
+    }
+
+    float h = State.x;
+    float Phi = State.y;
+
+    float2 uv = (float2(p) + 0.5) / float2(GridSize);
+    float2 X = (uv - 0.5) * DomainSize;
+
+    // dphi/dt = -P/rho, with P/rho = g * draft * shape  ->  rest state h = -draft * shape
+    Phi -= Dt * GRAVITY * ShipShape.z * ShipShape.w * ShipPressureShape(X);
+
+    // Sponge: absorb waves near the edges so nothing wraps around
+    float Edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float S = saturate(1.0 - Edge / max(SpongeWidth, 1e-4));
+    float Damp = exp(-SpongeStrength * S * S * Dt);
+    h *= Damp;
+    Phi *= Damp;
+
+    // Conjugate: the inverse FFT of this is the conjugate of the forward FFT
+    StateOut[p] = float2(h, -Phi);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact propagation in k-space
+// ---------------------------------------------------------------------------
+float Depth; // metres
+float Viscosity; // m^2/s (effective)
+float InvNormalization; // 1 / N^2
+
+Texture2D<float2> SpectrumIn; // inverse FFT of the conjugated state
+RWTexture2D<float2> SpectrumOut; // propagated spectrum of h + i*phi
+RWTexture2D<float2> DisplacementSpectrumOut; // Dx + i*Dy
+
+[numthreads(8, 8, 1)]
+void PropagateCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = uint2(GridSize);
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    uint2 pOpposite = (Size - p) % Size; // index of -k
+
+    // Undo the conjugate trick -> forward spectrum Q of q = h + i*phi
+    float2 Q = Conj(SpectrumIn.Load(int3(p, 0)));
+    float2 QMinus = Conj(SpectrumIn.Load(int3(pOpposite, 0)));
+
+    // Unpack the two real fields
+    float2 H = 0.5 * (Q + Conj(QMinus));
+    float2 Phi = 0.5 * DivI(Q - Conj(QMinus));
+
+    // Natural FFT layout: index n -> n (n < N/2) or n - N
+    int2 n = int2(p);
+    n.x = (n.x < GridSize.x / 2) ? n.x : n.x - GridSize.x;
+    n.y = (n.y < GridSize.y / 2) ? n.y : n.y - GridSize.y;
+
+    float2 K = float2(n) * (TWO_PI / DomainSize);
+    float k = length(K);
+
+    float2 HNext = H; // k = 0: keep the mean height
+    float2 PhiNext = float2(0, 0); // k = 0: potential offset is meaningless, drop it
+
+    if (k > 1e-6)
+    {
+        float th = tanh(min(k * Depth, 20.0));
+        float a = k * th; // dh/dt = a * phi
+        float w = sqrt(GRAVITY * a); // finite-depth dispersion
+        float c = cos(w * Dt);
+        float s = sin(w * Dt);
+
+        HNext = H * c + Phi * (a / w) * s;
+        PhiNext = Phi * c - H * (GRAVITY / w) * s;
+
+        float Damp = exp(-2.0 * Viscosity * k * k * Dt);
+        HNext *= Damp;
+        PhiNext *= Damp;
+    }
+
+    // Repack q = h + i*phi; the next inverse FFT returns the new state
+    SpectrumOut[p] = (HNext + MulI(PhiNext)) * InvNormalization;
+
+    // Horizontal displacement D = i (k/|k|) h, packed as Dx + i*Dy
+    float2 iH = MulI(HNext);
+    float2 DispSpectrum = (k > 1e-6) ? (K.x / k) * iH - (K.y / k) * HNext : float2(0.0, 0.0);
+    DisplacementSpectrumOut[p] = DispSpectrum * InvNormalization;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Output in cascade format
+// ---------------------------------------------------------------------------
+float Choppiness;
+float HullCompensation; // 0..1
+
+Texture2D<float2> DisplacementIn; // Dx + i*Dy (after inverse FFT)
+RWTexture2D<float4> OutputDisplacement; // R = Dx, G = Dy, B = h, A = dDx/dy
+RWTexture2D<float4> OutputDerivatives; // R = dh/dx, G = dh/dy, B = dDx/dx, A = dDy/dy
+
+// Adds back the static hull depression, so the water meets the hull at the waterline
+float HullLift(int2 q)
+{
+    float2 X = ((float2(q) + 0.5) / float2(GridSize) - 0.5) * DomainSize;
+    return HullCompensation * ShipShape.z * ShipShape.w * ShipPressureShape(X);
+}
+
+[numthreads(8, 8, 1)]
+void OutputCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    int2 Size = GridSize;
+    int2 p = int2(DispatchThreadId.xy);
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    int2 L = int2((p.x + Size.x - 1) % Size.x, p.y);
+    int2 R = int2((p.x + 1) % Size.x, p.y);
+    int2 D = int2(p.x, (p.y + Size.y - 1) % Size.y);
+    int2 U = int2(p.x, (p.y + 1) % Size.y);
+
+    // Height (with the hull depression hidden)
+    float h = StateIn.Load(int3(p, 0)).x + HullLift(p);
+    float hL = StateIn.Load(int3(L, 0)).x + HullLift(L);
+    float hR = StateIn.Load(int3(R, 0)).x + HullLift(R);
+    float hD = StateIn.Load(int3(D, 0)).x + HullLift(D);
+    float hU = StateIn.Load(int3(U, 0)).x + HullLift(U);
+
+    // Horizontal displacement (with choppiness)
+    float2 dC = DisplacementIn.Load(int3(p, 0)) * Choppiness;
+    float2 dL = DisplacementIn.Load(int3(L, 0)) * Choppiness;
+    float2 dR = DisplacementIn.Load(int3(R, 0)) * Choppiness;
+    float2 dD = DisplacementIn.Load(int3(D, 0)) * Choppiness;
+    float2 dU = DisplacementIn.Load(int3(U, 0)) * Choppiness;
+
+    // Central differences (metres -> dimensionless)
+    float Inv2Dx = float(Size.x) / (2.0 * DomainSize);
+
+    float Hx = (hR - hL) * Inv2Dx;
+    float Hy = (hU - hD) * Inv2Dx;
+    float Dxx = (dR.x - dL.x) * Inv2Dx;
+    float Dyy = (dU.y - dD.y) * Inv2Dx;
+    float Dxy = (dU.x - dD.x) * Inv2Dx;
+
+    OutputDisplacement[p] = float4(dC.x, dC.y, h, Dxy);
+    OutputDerivatives[p] = float4(Hx, Hy, Dxx, Dyy);
+}

@@ -1,0 +1,67 @@
+#include "/Engine/Public/Platform.ush"
+
+
+Texture2D<float2> IntialSpectrumTexture;
+RWTexture2D<float2> OutputSpectrum;
+RWTexture2D<float2> OutputSlopeSpectrum;
+
+int2 GridSize;
+float patchSize;
+float Time;
+
+
+static const float TWO_PI = 6.28318530718;
+static const float GRAVITY = 9.81;
+
+float2 ComplexMul(float2 A, float2 B)
+{
+    return float2(
+        A.x * B.x - A.y * B.y,
+        A.x * B.y + A.y * B.x
+    );
+}
+
+
+float2 ComplexConj(float2 A)
+{
+    return float2(A.x, -A.y);
+}
+
+float2 WaveVector(uint2 index)
+{
+    float2 Centerd = float2(index) - float2(GridSize) * 0.5;
+    return Centerd * (TWO_PI / patchSize);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadID : SV_DispatchThreadID)
+{
+    uint2 size = uint2(GridSize);
+    uint2 p = DispatchThreadID.xy;
+    
+    if (any(p >= size))
+    {
+        return;
+    }
+    
+    uint2 pOpposite = (size - p) % size;
+    
+    float2 H0k = IntialSpectrumTexture.Load(int3(p, 0));
+    float2 H0MinusK = IntialSpectrumTexture.Load(int3(pOpposite, 0));
+    
+    float2 k = WaveVector(p);
+    float kLength = length(k);
+    float Omega = sqrt(GRAVITY * kLength);
+    
+    float phase = Omega * Time;
+    float2 Rot = float2(cos(phase), sin(phase));
+    
+    float2 RotNeg = float2(Rot.x,-Rot.y);
+    
+    float2 Hkt = ComplexMul(H0k, Rot) + ComplexMul(ComplexConj(H0MinusK),RotNeg);
+
+    OutputSpectrum[p] = Hkt;
+    
+    float2 iH = float2(-Hkt.y, Hkt.x);
+    OutputSlopeSpectrum[p] = k.x * iH - k.y * Hkt;
+}

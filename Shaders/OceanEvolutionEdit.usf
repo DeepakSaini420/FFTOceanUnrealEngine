@@ -1,0 +1,122 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2> InitialSpectrum; // Gaussian noise xi(k), fixed
+RWTexture2D<float2> OutputSpectrum;
+RWTexture2D<float2> OutputSlopeSpectrum;
+
+int2 GridSize;
+float PatchSize;
+float Time;
+
+// Wind sea
+float2 WindDirection;
+float WindSpeed;
+float PhillipA;
+float WindSpread;
+float WindSpreadNorm;
+
+// Swell
+float2 SwellDirection;
+float SwellPeakK;
+float SwellWidthK;
+float SwellEnergy;
+float SwellSpread;
+float SwellSpreadNorm;
+
+static const float TWO_PI = 6.28318530718;
+static const float GRAVITY = 9.81;
+
+float2 ComplexMul(float2 A, float2 B)
+{
+    return float2(A.x * B.x - A.y * B.y,
+                  A.x * B.y + A.y * B.x);
+}
+
+float2 ComplexConj(float2 A)
+{
+    return float2(A.x, -A.y);
+}
+
+float2 WaveVector(uint2 Index)
+{
+    return (float2(Index) - float2(GridSize) * 0.5) * (TWO_PI / PatchSize);
+}
+
+// Phillips with adjustable directional spread, waves travel with the wind only
+float WindSea(float2 K, float kLen)
+{
+    float L = (WindSpeed * WindSpeed) / GRAVITY;
+    float k2 = kLen * kLen;
+
+    float Align = dot(K / kLen, WindDirection);
+    float Direction = pow(max(Align, 0.0), WindSpread) * WindSpreadNorm;
+
+    float SmallWave = L * 0.001;
+    float Damping = exp(-k2 * SmallWave * SmallWave);
+
+    return PhillipA * exp(-1.0 / (k2 * L * L)) / (k2 * k2) * Direction * Damping;
+}
+
+// Narrow band of long waves around SwellPeakK, from SwellDirection
+float Swell(float2 K, float kLen)
+{
+    if (SwellEnergy <= 0.0)
+    {
+        return 0.0;
+    }
+
+    float r = (kLen - SwellPeakK) / SwellWidthK;
+    float Radial = exp(-0.5 * r * r) / (SwellWidthK * 2.50662827); // normalised Gaussian in |k|
+
+    float Align = dot(K / kLen, SwellDirection);
+    float Direction = pow(max(Align, 0.0), SwellSpread) * SwellSpreadNorm;
+
+    return SwellEnergy * Radial * Direction / kLen; // polar -> Cartesian density
+}
+
+float Spectrum(float2 K)
+{
+    float kLen = length(K);
+    if (kLen < 1e-6)
+    {
+        return 0.0;
+    }
+    return WindSea(K, kLen) + Swell(K, kLen);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 Size = uint2(GridSize);
+    uint2 p = DispatchThreadId.xy;
+    if (any(p >= Size))
+    {
+        return;
+    }
+
+    uint2 pOpposite = (Size - p) % Size; // index of -k
+
+    float2 K = WaveVector(p);
+    float2 KMinus = WaveVector(pOpposite);
+    float DeltaK = TWO_PI / PatchSize;
+
+    // Live spectrum x fixed noise
+    float2 H0k = InitialSpectrum.Load(int3(p, 0))
+                    * sqrt(Spectrum(K) * 0.5) * DeltaK;
+    float2 H0MinusK = InitialSpectrum.Load(int3(pOpposite, 0))
+                    * sqrt(Spectrum(KMinus) * 0.5) * DeltaK;
+
+    float Omega = sqrt(GRAVITY * length(K));
+    float Phase = Omega * Time;
+
+    float2 Rot = float2(cos(Phase), sin(Phase));
+    float2 RotNeg = float2(Rot.x, -Rot.y);
+
+    // h(k,t) = h0(k) e^{iwt} + conj(h0(-k)) e^{-iwt}
+    float2 Hkt = ComplexMul(H0k, Rot) + ComplexMul(ComplexConj(H0MinusK), RotNeg);
+    OutputSpectrum[p] = Hkt;
+
+    // Packed slopes: real = dh/dx, imag = dh/dy after IFFT
+    float2 iH = float2(-Hkt.y, Hkt.x);
+    OutputSlopeSpectrum[p] = K.x * iH - K.y * Hkt;
+}
